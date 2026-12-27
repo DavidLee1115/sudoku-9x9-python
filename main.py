@@ -1,18 +1,9 @@
 """Exact 9x9 Sudoku solver in pure Python 3.13 (standard library only).
 
-Revision 5: Optimized 27-integer three-band bit-parallel batch solver
-(Stage 1) with lazy per-digit propagation + tuned dirty-unit bitmask MRV DFS
+Revision 6: Hybrid clue-sorted 27-integer three-band bit-parallel batch solver
+(Stage 1) with zero-carry periodic masks for simultaneous naked singles and
+row/box/column hidden singles, plus dirty-unit bitmask singles + MRV DFS
 fallback (Stage 2) starting from the already-propagated state.
-
-Key optimizations over Rev 4:
-- Eliminates redundant per-pass naked-single recomputation when a previous
-  digit placement leaves candidates unchanged (only runs naked singles when
-  useful, and computes `ns` once per outer pass across all 3 bands).
-- Replaces `_solve_single_from_state` inner bit-extraction overhead with direct
-  per-band shifts + precomputed `_CELL_UBITS` & `_BIT_TO_CHAR` locals.
-- Removes disabled compact-LC branch overhead; uses tuned `_BATCH_SIZE = 128`
-  for L1/L2 cache efficiency and lower worst-case iteration depth per chunk.
-- Uses zero-allocation fast slice parsing and C-speed hex-nibble unpacking.
 """
 
 import os
@@ -141,12 +132,15 @@ def _propagate(
         if not miss:
             continue
         u = units[ui]
-        one = 0
-        two = 0
-        for c in u:
-            m = cands[c]
-            two |= one & m
-            one |= m
+        one = cands[u[0]]
+        m = cands[u[1]]; two = one & m; one |= m
+        m = cands[u[2]]; two |= one & m; one |= m
+        m = cands[u[3]]; two |= one & m; one |= m
+        m = cands[u[4]]; two |= one & m; one |= m
+        m = cands[u[5]]; two |= one & m; one |= m
+        m = cands[u[6]]; two |= one & m; one |= m
+        m = cands[u[7]]; two |= one & m; one |= m
+        m = cands[u[8]]; two |= one & m; one |= m
         if (one & miss) != miss:
             return False
         hs = one & ~two & miss
@@ -326,7 +320,7 @@ def _batch_solve_singles(
         b2 = ((cu2 | (cu2 >> 1) | (cu2 >> 2)) & m_box_lsb) * 0x1C0E07
         c2[d] = full ^ (filled2 | r2 | b2 | cu)
 
-    while True:
+    while filled0 != full or filled1 != full or filled2 != full:
         any_placed = 0
 
         # Naked singles per band (unrolled)
@@ -376,9 +370,7 @@ def _batch_solve_singles(
             p1 = k1 & ns1
             p2 = k2 & ns2
 
-            # Skip hidden-single math when a digit is already completely placed across all puzzles
             if k0 | k1 | k2:
-                # Band 0
                 if k0:
                     k0a = k0 >> 1
                     k0b = k0 >> 2
@@ -400,7 +392,6 @@ def _batch_solve_singles(
                 else:
                     vo0 = vt0 = 0
 
-                # Band 1
                 if k1:
                     k1a = k1 >> 1
                     k1b = k1 >> 2
@@ -422,7 +413,6 @@ def _batch_solve_singles(
                 else:
                     vo1 = vt1 = 0
 
-                # Band 2
                 if k2:
                     k2a = k2 >> 1
                     k2b = k2 >> 2
@@ -582,39 +572,31 @@ def solve_bytes(data: bytes) -> bytes:
             pos += 82
         return b"\n".join(out) + b"\n"
 
-    b0_parts: list[bytes] = []
-    b1_parts: list[bytes] = []
-    b2_parts: list[bytes] = []
-    a0 = b0_parts.append
-    a1 = b1_parts.append
-    a2 = b2_parts.append
-    for _ in range(n):
-        a0(data[pos : pos + 27])
-        a1(data[pos + 27 : pos + 54])
-        a2(data[pos + 54 : pos + 81])
-        pos += 82
+    # Extract lines and group by clue count descending so high-clue batches finish early
+    lines = [data[pos + i * 82 : pos + i * 82 + 81] for i in range(n)]
+    order = sorted(range(n), key=lambda i: lines[i].count(46))
+    out_all: list[bytes] = [b""] * n
 
     bs = _BATCH_SIZE
-    out_all: list[bytes] = []
-    extend = out_all.extend
     i = 0
     while i < n:
         end = i + bs
         if end > n:
             end = n
+        idxs = order[i:end]
         cur_b = end - i
         if cur_b <= 8:
-            for k in range(i, end):
-                extend([_solve_single_raw(b0_parts[k] + b1_parts[k] + b2_parts[k])])
+            for idx in idxs:
+                out_all[idx] = _solve_single_raw(lines[idx])
         else:
-            extend(
-                _solve_chunk(
-                    b"".join(b0_parts[i:end]),
-                    b"".join(b1_parts[i:end]),
-                    b"".join(b2_parts[i:end]),
-                    cur_b,
-                )
+            res = _solve_chunk(
+                b"".join(lines[idx][:27] for idx in idxs),
+                b"".join(lines[idx][27:54] for idx in idxs),
+                b"".join(lines[idx][54:] for idx in idxs),
+                cur_b,
             )
+            for idx, sol in zip(idxs, res):
+                out_all[idx] = sol
         i = end
     return b"\n".join(out_all) + b"\n"
 
